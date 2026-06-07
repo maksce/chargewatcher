@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 import IOKit.ps
 
 struct PowerInfo {
@@ -54,24 +55,32 @@ final class PowerMonitor: ObservableObject {
 
         let batteryPercent = desc[kIOPSCurrentCapacityKey] as? Int
 
-        // Voltage is reported in mV, amperage in mA
-        let voltageMV = desc["Voltage"] as? Double ?? (desc["Voltage"] as? Int).map { Double($0) }
-        let amperageMА = desc["Amperage"] as? Double ?? (desc["Amperage"] as? Int).map { Double($0) }
+        // Voltage is reported in mV, amperage in mA. Some macOS versions omit these
+        // from IOPS and only expose them via AppleSmartBattery in IORegistry.
+        let battery = readBatteryRegistry()
+        let voltageMV = numericValue(desc["Voltage"]) ?? battery["Voltage"]
+        let amperageMA = numericValue(desc["Amperage"])
+            ?? numericValue(desc["Current"])
+            ?? battery["Amperage"]
+            ?? battery["InstantAmperage"]
 
         let voltage = voltageMV.map { $0 / 1000.0 }
-        let amperage = amperageMА.map { abs($0) / 1000.0 }
+        let amperage = amperageMA.map { abs($0) / 1000.0 }
 
         var currentWatts: Double? = nil
         if let v = voltage, let a = amperage, isPluggedIn {
             currentWatts = v * a
         }
 
-        // Adapter details — available on Apple Silicon / newer hardware
+        // Adapter details — prefer the dedicated IOPS API which is more reliably populated
+        // than the AdapterDetails sub-dictionary on the power-source entry.
         var adapterWatts: Double? = nil
         var adapterDescription: String? = nil
-        if let adapterDetails = desc["AdapterDetails"] as? [String: Any] {
-            if let w = adapterDetails["Watts"] as? Int { adapterWatts = Double(w) }
-            if let name = adapterDetails["Description"] as? String { adapterDescription = name }
+        let adapterDetails = (IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any])
+            ?? (desc["AdapterDetails"] as? [String: Any])
+        if let adapterDetails {
+            adapterWatts = numericValue(adapterDetails[kIOPSPowerAdapterWattsKey])
+            adapterDescription = (adapterDetails["Name"] as? String) ?? (adapterDetails["Description"] as? String)
         }
 
         return PowerInfo(
@@ -84,5 +93,30 @@ final class PowerMonitor: ObservableObject {
             batteryPercent: batteryPercent,
             adapterDescription: adapterDescription
         )
+    }
+
+    private static func numericValue(_ value: Any?) -> Double? {
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let i = value as? Int { return Double(i) }
+        if let d = value as? Double { return d }
+        return nil
+    }
+
+    private static func readBatteryRegistry() -> [String: Double] {
+        let match = IOServiceMatching("AppleSmartBattery")
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, match)
+        guard service != 0 else { return [:] }
+        defer { IOObjectRelease(service) }
+
+        var props: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let dict = props?.takeRetainedValue() as? [String: Any]
+        else { return [:] }
+
+        var out: [String: Double] = [:]
+        for key in ["Voltage", "Amperage", "InstantAmperage"] {
+            if let v = numericValue(dict[key]) { out[key] = v }
+        }
+        return out
     }
 }
